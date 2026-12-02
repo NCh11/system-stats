@@ -8,6 +8,7 @@ arguments print {"error": ...} and exit 1; a failed collector puts "error"
 inside its section while the tool still exits 0.
 """
 
+import ctypes
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ import subprocess
 import sys
 import time
 
-SYSTEM = platform.system()  # "Darwin" | "Linux"
+SYSTEM = platform.system()  # "Darwin" | "Linux" | "Windows"
 DEFAULT_TOP_N = 5
 MAX_TOP_N = 100
 DEFAULT_BENCH_MB = 64
@@ -40,7 +41,51 @@ def _section(fn):
         return {"error": str(e)}
 
 
+def _json_list(data):
+    """PowerShell ConvertTo-Json yields a dict for one item; normalize to list."""
+    if data is None:
+        return []
+    if isinstance(data, dict):
+        return [data]
+    return list(data)
+
+
+# --- load -------------------------------------------------------------------
+
+def _load_windows():
+    class FILETIME(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", ctypes.c_uint32),
+            ("dwHighDateTime", ctypes.c_uint32),
+        ]
+
+    def _to_int(ft):
+        return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+
+    def _snapshot():
+        idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
+        ok = ctypes.windll.kernel32.GetSystemTimes(
+            ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+        )
+        if not ok:
+            raise OSError("GetSystemTimes failed")
+        return _to_int(idle), _to_int(kernel), _to_int(user)
+
+    idle1, kernel1, user1 = _snapshot()
+    time.sleep(1.0)
+    idle2, kernel2, user2 = _snapshot()
+    idle = idle2 - idle1
+    total = (kernel2 - kernel1) + (user2 - user1)  # kernel includes idle
+    usage = (1.0 - idle / total) * 100 if total else 0.0
+    return {
+        "cpu_usage_pct": round(usage, 1),
+        "cpu_count": os.cpu_count(),
+    }
+
+
 def collect_load():
+    if SYSTEM == "Windows":
+        return _load_windows()
     l1, l5, l15 = os.getloadavg()
     return {
         "loadavg_1m": round(l1, 2),
@@ -49,6 +94,8 @@ def collect_load():
         "cpu_count": os.cpu_count(),
     }
 
+
+# --- memory -----------------------------------------------------------------
 
 def _mem_darwin():
     total = int(_run(["sysctl", "-n", "hw.memsize"]).strip())
@@ -81,18 +128,50 @@ def _mem_linux():
     }
 
 
+def _mem_windows():
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32),
+            ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    stat = MEMORYSTATUSEX()
+    stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+        raise OSError("GlobalMemoryStatusEx failed")
+    total = stat.ullTotalPhys
+    available = stat.ullAvailPhys
+    return {
+        "total_bytes": total,
+        "used_bytes": total - available,
+        "available_bytes": available,
+    }
+
+
 def collect_mem():
     if SYSTEM == "Darwin":
         return _mem_darwin()
     if SYSTEM == "Linux":
         return _mem_linux()
+    if SYSTEM == "Windows":
+        return _mem_windows()
     return {"error": f"unsupported platform: {SYSTEM}"}
 
 
+# --- disk -------------------------------------------------------------------
+
 def collect_disk():
-    usage = shutil.disk_usage("/")
+    path = os.path.abspath(os.sep)
+    usage = shutil.disk_usage(path)
     return {
-        "path": "/",
+        "path": path,
         "total_bytes": usage.total,
         "used_bytes": usage.used,
         "free_bytes": usage.free,
@@ -100,12 +179,18 @@ def collect_disk():
     }
 
 
+# --- uptime -----------------------------------------------------------------
+
 def _uptime_seconds():
     if SYSTEM == "Darwin":
         out = _run(["sysctl", "-n", "kern.boottime"])
         return time.time() - float(re.search(r"sec = (\d+)", out).group(1))
     if SYSTEM == "Linux":
         return float(open("/proc/uptime").read().split()[0])
+    if SYSTEM == "Windows":
+        get_tick = ctypes.windll.kernel32.GetTickCount64
+        get_tick.restype = ctypes.c_ulonglong
+        return get_tick() / 1000.0
     raise ValueError(f"unsupported platform: {SYSTEM}")
 
 
@@ -119,7 +204,42 @@ def collect_uptime():
     }
 
 
+# --- processes --------------------------------------------------------------
+
+def _top_windows(top_n):
+    script = (
+        "$cpu = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors; "
+        "$total = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory; "
+        "Get-CimInstance Win32_PerfFormattedData_PerfProc_Process "
+        "| Where-Object { $_.Name -ne '_Total' -and $_.Name -ne 'Idle' } "
+        "| Sort-Object PercentProcessorTime -Descending "
+        f"| Select-Object -First {top_n} "
+        "| ForEach-Object { [pscustomobject]@{ "
+        "pid = [int]$_.IDProcess; "
+        "cpu_pct = [math]::Round([double]$_.PercentProcessorTime / $cpu, 1); "
+        "mem_pct = [math]::Round([double]$_.WorkingSetPrivate / $total * 100, 1); "
+        "cmd = $_.Name } } "
+        "| ConvertTo-Json -Compress"
+    )
+    out = _run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
+    ).strip()
+    procs = []
+    for item in _json_list(json.loads(out) if out else []):
+        procs.append(
+            {
+                "pid": int(item["pid"]),
+                "cpu_pct": float(item["cpu_pct"]),
+                "mem_pct": float(item["mem_pct"]),
+                "cmd": str(item["cmd"]),
+            }
+        )
+    return {"processes": procs}
+
+
 def collect_top(top_n):
+    if SYSTEM == "Windows":
+        return _top_windows(top_n)
     if SYSTEM == "Darwin":
         cmd = ["ps", "-Ao", "pid=,pcpu=,pmem=,comm=", "-r"]
     elif SYSTEM == "Linux":
@@ -136,7 +256,31 @@ def collect_top(top_n):
     return {"processes": procs}
 
 
+# --- ports ------------------------------------------------------------------
+
+def _ports_windows():
+    script = (
+        "$names = @{}; "
+        "Get-Process | ForEach-Object { $names[[int]$_.Id] = $_.ProcessName }; "
+        "Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue "
+        "| ForEach-Object { [pscustomobject]@{ "
+        "port = [int]$_.LocalPort; "
+        "process = $names[[int]$_.OwningProcess] } } "
+        "| Sort-Object port -Unique "
+        "| ConvertTo-Json -Compress"
+    )
+    out = _run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
+    ).strip()
+    listening = []
+    for item in _json_list(json.loads(out) if out else []):
+        listening.append({"port": int(item["port"]), "process": str(item["process"])})
+    return {"listening": listening}
+
+
 def collect_ports():
+    if SYSTEM == "Windows":
+        return _ports_windows()
     out = _run(["lsof", "+c", "0", "-nP", "-iTCP", "-sTCP:LISTEN"])
     seen = {}
     for line in out.splitlines()[1:]:
@@ -150,6 +294,8 @@ def collect_ports():
         ]
     }
 
+
+# --- bench ------------------------------------------------------------------
 
 def collect_bench(mb):
     block = os.urandom(1024 * 1024)

@@ -6,14 +6,18 @@
 
 ## Что понадобится
 
-- macOS или Linux, терминал с bash/zsh и Python 3.
+- macOS, Linux или Windows, терминал (bash/zsh либо PowerShell/cmd) и Python 3.
 - Codex с доступом к папке проекта и разрешением на локальную диагностику.
-- Для macOS: системные `sysctl` и `vm_stat`; для Linux: доступ к `/proc`.
-- Для дополнительных секций: `ps` для процессов, `lsof` для портов.
+- Для macOS: системные `sysctl` и `vm_stat`; для Linux: доступ к `/proc`;
+  для Windows: стандартная библиотека Python и PowerShell.
+- Для дополнительных секций: `ps` для процессов и `lsof` для портов
+  (macOS/Linux) либо PowerShell `Get-CimInstance`/`Get-NetTCPConnection`
+  (Windows).
 
-Python-пакеты устанавливать не нужно. Windows этим примером не поддерживается.
-Диагностика относится к машине, где выполняется Python: в удалённой среде
-это будет удалённая машина, а не ваш ноутбук.
+Python-пакеты устанавливать не нужно. Инструмент работает только на стандартной
+библиотеке Python и поддерживает macOS, Linux и Windows. Диагностика относится
+к машине, где выполняется Python: в удалённой среде это будет удалённая машина,
+а не ваш ноутбук.
 
 ## Как устроен пример
 
@@ -36,8 +40,22 @@ Skill задаёт процедуру, а Python выполняет измере
 Откройте терминал в корне проекта — в папке, где лежит этот README.
 Выполните:
 
+macOS / Linux (bash/zsh):
+
 ```bash
 TOOL_ARGS='{"section":"load,mem,disk"}' python3 tools/system-stats/system-stats.py
+```
+
+Windows (PowerShell):
+
+```powershell
+$env:TOOL_ARGS='{"section":"load,mem,disk"}'; python tools\system-stats\system-stats.py
+```
+
+Windows (cmd):
+
+```bat
+set "TOOL_ARGS={"section":"load,mem,disk"}" && python tools\system-stats\system-stats.py
 ```
 
 Ожидается JSON с ключами `load`, `mem`, `disk`. Значения зависят от вашей
@@ -72,10 +90,13 @@ TOOL_ARGS='{"section":"load,mem,disk"}' python3 tools/system-stats/system-stats.
 Ожидаемый формат ответа (условный пример, не измерения вашей машины):
 
 ```text
-Нагрузка: средняя за 5 минут — 1,2 при 8 логических CPU.
-Память: доступно около 25% от общего объёма.
-Диск /: занято 63%.
+Нагрузка: загрузка CPU 8% при 12 логических CPU (Windows).
+Память: доступно около 63% от общего объёма.
+Диск D:\: занято 68%.
 ```
+
+На macOS/Linux вместо `cpu_usage_pct` в `load` будет `loadavg_5m`, и пример
+ответа описывает среднюю нагрузку за 5 минут.
 
 Сверьте цифры ответа с JSON именно этого запуска. Если после разрешённого
 запуска секция всё ещё возвращает `error`, сохраните текст ошибки для
@@ -92,9 +113,17 @@ TOOL_ARGS='{"section":"load,mem,disk"}' python3 tools/system-stats/system-stats.
 
 Затем в терминале проверьте неправильный аргумент:
 
+macOS / Linux (bash/zsh):
+
 ```bash
 TOOL_ARGS='{"section":"unknown"}' python3 tools/system-stats/system-stats.py
 echo $?
+```
+
+Windows (PowerShell):
+
+```powershell
+$env:TOOL_ARGS='{"section":"unknown"}'; python tools\system-stats\system-stats.py; Write-Output "EXIT=$LASTEXITCODE"
 ```
 
 Ожидается JSON с `error`, содержащим `invalid arguments`, и код выхода `1`.
@@ -120,3 +149,38 @@ echo $?
 
 Пороговые значения в справке — учебные ориентиры. Этот короткий снимок
 не устанавливает причину торможения и не заменяет полноценную диагностику.
+
+## Проверка погодного skill
+
+Погодный скилл `weather` устроен так же, как `system-stats`, и получает
+данные из Open-Meteo. Локация берётся **только из города, названного
+в чате**, — по IP она не определяется.
+
+Составляющие:
+
+- [SKILL.md](.agents/skills/weather/SKILL.md) — когда применять скилл и что делать.
+- [Справка](knowledge/weather/weather.md) — аргументы, секции, формат, ошибки и таблица `weather_code`.
+- [Python-инструмент](tools/weather/weather.py) — геокодинг и запрос прогноза, вывод JSON.
+
+Проверьте инструмент в терминале (Windows, PowerShell):
+
+```powershell
+$env:TOOL_ARGS='{"city":"Москва","section":"current,daily"}'; python tools\weather\weather.py
+```
+
+Ожидается JSON с ключами `current` и `daily` и полем `location`. Затем
+в новом чате спросите:
+
+> Какая сейчас погода в Москве?
+
+Агент должен выбрать skill `weather`, передать город из сообщения и
+ответить по фактическому JSON. Неверный аргумент:
+
+```powershell
+$env:TOOL_ARGS='{"city":""}'; python tools\weather\weather.py; Write-Output "EXIT=$LASTEXITCODE"
+```
+
+Ожидается JSON с `error` (`invalid arguments`) и код выхода `1`. Если
+город не задан в запросе, агент должен спросить его, а не угадывать.
+
+Данные предоставляются [Open-Meteo](https://open-meteo.com/).
